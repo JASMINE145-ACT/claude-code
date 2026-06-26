@@ -43,9 +43,13 @@ afterAll(() => {
 
 const mockSetModel = mock(() => {})
 const mockSubmitMessage = mock(async function* (_input: string) {})
+const mockQueryEngineConfigs: any[] = []
 
 mockModulePreservingExports('../../../QueryEngine.ts', {
   QueryEngine: class MockQueryEngine {
+    constructor(config: any) {
+      mockQueryEngineConfigs.push(config)
+    }
     submitMessage = mockSubmitMessage
     interrupt = mock(() => {})
     resetAbortController = mock(() => {})
@@ -149,6 +153,17 @@ mockModulePreservingExports('../../../utils/settings/settings.ts', {
   getSettings_DEPRECATED: mockGetSettings,
 })
 
+const mockGetAssistantProfile = mock((): any => null)
+mockModulePreservingExports('../assistantProfiles.ts', {
+  getAssistantProfile: mockGetAssistantProfile,
+  filterMcpConfigsForAssistantProfile: mock((configs: any) => configs),
+  filterCommandsForAssistantProfile: mock((commands: any) => commands),
+  buildAssistantClaudeMdContext: mock((profile: any) => ({
+    claudeMd: profile.instructions.claude_md,
+    currentDate: 'Today',
+  })),
+})
+
 const mockDeserializeMessages = mock((msgs: unknown[]) => msgs)
 mockModulePreservingExports('../../../utils/conversationRecovery.ts', {
   deserializeMessages: mockDeserializeMessages,
@@ -183,6 +198,13 @@ const mockGetCommands = mock(async () => [
     type: 'prompt',
     userInvocable: false,
     isHidden: true,
+  },
+  {
+    name: 'config',
+    description: 'Open config panel',
+    type: 'local-jsx',
+    userInvocable: true,
+    isHidden: false,
   },
 ])
 
@@ -233,6 +255,10 @@ describe('AcpAgent', () => {
   beforeEach(() => {
     delete process.env.ACP_PERMISSION_MODE
     delete process.env.CLAUDE_CODE_ACP_ALLOW_BYPASS_PERMISSIONS
+    delete process.env.ANTHROPIC_BASE_URL
+    delete process.env.ANTHROPIC_MODEL
+    delete process.env.ANTHROPIC_DEFAULT_SONNET_MODEL
+    delete process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
     mockSetModel.mockClear()
     mockSwitchSession.mockClear()
     mockSubmitMessage.mockReset()
@@ -241,6 +267,9 @@ describe('AcpAgent', () => {
     mockGetDefaultAppState.mockClear()
     mockGetSettings.mockReset()
     mockGetSettings.mockImplementation(() => ({}))
+    mockGetAssistantProfile.mockReset()
+    mockGetAssistantProfile.mockImplementation(() => null)
+    mockQueryEngineConfigs.length = 0
     ;(forwardSessionUpdates as ReturnType<typeof mock>).mockReset()
     ;(forwardSessionUpdates as ReturnType<typeof mock>).mockImplementation(
       async () => ({ stopReason: 'end_turn' as const }),
@@ -379,6 +408,73 @@ describe('AcpAgent', () => {
       expect(res.modes?.currentModeId).toBe('plan')
     })
 
+    test('applies CCB assistant profile to session config', async () => {
+      mockGetAssistantProfile.mockImplementationOnce(() => ({
+        schema_version: 1,
+        id: 'finance-analysis',
+        name: 'Finance Analysis',
+        enabled: true,
+        source: 'user',
+        created_at: '2026-06-13T00:00:00.000Z',
+        updated_at: '2026-06-13T00:00:00.000Z',
+        instructions: {
+          system_prompt: 'Finance system prompt',
+          claude_md: 'Finance CLAUDE.md',
+        },
+        recommended_prompts: [],
+        defaults: {
+          model: 'glm-5.1',
+          permission_mode: 'plan',
+          skills: { enabled: [], disabled: [] },
+          mcp: { enabled: [], disabled: [] },
+        },
+      }))
+      const agent = new AcpAgent(makeConn())
+      const res = await agent.newSession({
+        cwd: '/tmp',
+        _meta: { ccbAssistantProfileId: 'finance-analysis' },
+      } as any)
+
+      expect(mockGetAssistantProfile).toHaveBeenCalledWith(
+        'finance-analysis',
+        expect.any(String),
+      )
+      expect(res.modes?.currentModeId).toBe('plan')
+      expect(res.models?.currentModelId).toBe('glm-5.1')
+      expect(mockSetModel).toHaveBeenCalledWith('glm-5.1')
+      expect(mockQueryEngineConfigs.at(-1)?.customSystemPrompt).toBe(
+        'Finance system prompt',
+      )
+      expect(mockQueryEngineConfigs.at(-1)?.userContextOverride).toEqual({
+        claudeMd: 'Finance CLAUDE.md',
+        currentDate: 'Today',
+      })
+      expect(mockQueryEngineConfigs.at(-1)?.userSpecifiedModel).toBe('glm-5.1')
+    })
+
+    test('blocks global CLAUDE when profile id is present but profile file is missing', async () => {
+      mockGetAssistantProfile.mockImplementationOnce(() => null)
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const agent = new AcpAgent(makeConn())
+      await agent.newSession({
+        cwd: '/tmp',
+        _meta: {
+          ccbAssistantProfileId: 'missing-profile',
+          preset_context: 'Shell injected prompt',
+        },
+      } as any)
+
+      expect(mockGetAssistantProfile).toHaveBeenCalledWith(
+        'missing-profile',
+        expect.any(String),
+      )
+      expect(warnSpy).toHaveBeenCalled()
+      expect(
+        mockQueryEngineConfigs.at(-1)?.userContextOverride?.claudeMd,
+      ).toContain('missing-profile')
+      warnSpy.mockRestore()
+    })
+
     test('rejects _meta.permissionMode bypass without a local ACP bypass gate', async () => {
       mockGetSettings.mockImplementationOnce(() => ({
         permissions: { defaultMode: 'acceptEdits' },
@@ -462,6 +558,25 @@ describe('AcpAgent', () => {
       await expect(
         agent.prompt({ sessionId: 'nonexistent', prompt: [] } as any),
       ).rejects.toThrow('nonexistent')
+    })
+
+    test('redirects stale session id to sole active session after process rebuild', async () => {
+      const agent = new AcpAgent(makeConn())
+      const { sessionId: activeSessionId } = await agent.newSession({
+        cwd: '/tmp',
+      } as any)
+      ;(forwardSessionUpdates as ReturnType<typeof mock>).mockResolvedValueOnce(
+        { stopReason: 'end_turn' },
+      )
+      const res = await agent.prompt({
+        sessionId: 'stale-persisted-id-from-aioncore',
+        prompt: [{ type: 'text', text: 'hello after idle kill' }],
+      } as any)
+      expect(res.stopReason).toBe('end_turn')
+      expect(forwardSessionUpdates).toHaveBeenCalled()
+      expect(
+        (forwardSessionUpdates as ReturnType<typeof mock>).mock.calls[0]?.[0],
+      ).toBe(activeSessionId)
     })
 
     test('returns end_turn for empty prompt text', async () => {
@@ -627,6 +742,161 @@ describe('AcpAgent', () => {
         modelId: 'sonnet[1m]',
       } as any)
       expect(mockSetModel).toHaveBeenCalledWith('sonnet[1m]')
+    })
+
+    test('exposes MiniMax variant ids when MiniMax is configured', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      const originalSonnet = process.env.ANTHROPIC_DEFAULT_SONNET_MODEL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'minimax-m3'
+      mockGetMainLoopModel.mockReturnValueOnce('minimax-m3/default')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const res = await agent.newSession({ cwd: '/tmp' } as any)
+        expect(res.models?.availableModels.map(m => m.modelId)).toEqual([
+          'minimax-m3',
+          'minimax-m3-thinking',
+        ])
+        expect(res.models?.currentModelId).toBe('minimax-m3')
+        expect(mockSetModel).toHaveBeenCalledWith('minimax-m3')
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+        restoreEnv('ANTHROPIC_DEFAULT_SONNET_MODEL', originalSonnet)
+      }
+    })
+
+    test('switches to minimax-m3-thinking and refreshes session model list', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      mockGetMainLoopModel.mockReturnValueOnce('minimax-m3')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+        mockSetModel.mockClear()
+        await agent.unstable_setSessionModel({
+          sessionId,
+          modelId: 'minimax-m3-thinking',
+        } as any)
+        const session = agent.sessions.get(sessionId)
+        expect(mockSetModel).toHaveBeenCalledWith('minimax-m3-thinking')
+        expect(session?.models.currentModelId).toBe('minimax-m3-thinking')
+        expect(session?.models.availableModels.map(m => m.modelId)).toEqual([
+          'minimax-m3',
+          'minimax-m3-thinking',
+        ])
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+      }
+    })
+
+    test('accepts minimax-m3-thinking on legacy effort-tier session lists', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      mockGetMainLoopModel.mockReturnValueOnce('minimax-m3/default')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+        const session = agent.sessions.get(sessionId)
+        session!.models = {
+          currentModelId: 'minimax-m3/default',
+          availableModels: [
+            { modelId: 'minimax-m3/default', name: 'Default' },
+            { modelId: 'minimax-m3/low', name: 'Low' },
+          ],
+        }
+        mockSetModel.mockClear()
+        await agent.unstable_setSessionModel({
+          sessionId,
+          modelId: 'minimax-m3-thinking',
+        } as any)
+        expect(mockSetModel).toHaveBeenCalledWith('minimax-m3-thinking')
+        expect(session?.models.currentModelId).toBe('minimax-m3-thinking')
+        expect(session?.models.availableModels.map(m => m.modelId)).toEqual([
+          'minimax-m3',
+          'minimax-m3-thinking',
+        ])
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+      }
+    })
+
+    test('resumeSession upgrades legacy effort-tier model list for MiniMax', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      mockGetMainLoopModel.mockReturnValueOnce('minimax-m3/default')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+        const session = agent.sessions.get(sessionId)
+        session!.models = {
+          currentModelId: 'minimax-m3/default',
+          availableModels: [
+            { modelId: 'minimax-m3/default', name: 'Default' },
+            { modelId: 'minimax-m3/low', name: 'Low' },
+          ],
+        }
+        session!.configOptions = []
+
+        const resumed = await agent.unstable_resumeSession({
+          sessionId,
+          cwd: '/tmp',
+        } as any)
+
+        expect(resumed.models?.availableModels.map(m => m.modelId)).toEqual([
+          'minimax-m3',
+          'minimax-m3-thinking',
+        ])
+        expect(resumed.models?.currentModelId).toBe('minimax-m3')
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+      }
+    })
+
+    test('createSession restores minimax-m3-thinking after session evicted and resumed', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      mockGetMainLoopModel.mockReturnValue('minimax-m3')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+        await agent.unstable_setSessionModel({
+          sessionId,
+          modelId: 'minimax-m3-thinking',
+        } as any)
+        await agent.unstable_closeSession({ sessionId } as any)
+        const resumed = await agent.unstable_resumeSession({
+          sessionId,
+          cwd: '/tmp',
+        } as any)
+        expect(resumed.models?.currentModelId).toBe('minimax-m3-thinking')
+        expect(resumed.models?.availableModels.map(m => m.modelId)).toEqual([
+          'minimax-m3',
+          'minimax-m3-thinking',
+        ])
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+      }
+    })
+
+    test('setSessionConfigOption model path accepts minimax-m3-thinking', async () => {
+      const originalBaseUrl = process.env.ANTHROPIC_BASE_URL
+      process.env.ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic'
+      mockGetMainLoopModel.mockReturnValueOnce('minimax-m3')
+      try {
+        const agent = new AcpAgent(makeConn())
+        const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+        mockSetModel.mockClear()
+        await agent.setSessionConfigOption({
+          sessionId,
+          configId: 'model',
+          value: 'minimax-m3-thinking',
+        } as any)
+        const session = agent.sessions.get(sessionId)
+        expect(mockSetModel).toHaveBeenCalledWith('minimax-m3-thinking')
+        expect(session?.models.currentModelId).toBe('minimax-m3-thinking')
+      } finally {
+        restoreEnv('ANTHROPIC_BASE_URL', originalBaseUrl)
+      }
     })
   })
 
@@ -1131,7 +1401,7 @@ describe('AcpAgent', () => {
   })
 
   describe('commands', () => {
-    test('sends filtered prompt-type commands to client', async () => {
+    test('sends headless-safe commands to client', async () => {
       const conn = makeConn()
       const agent = new AcpAgent(conn)
       await agent.newSession({ cwd: '/tmp' } as any)
@@ -1148,8 +1418,20 @@ describe('AcpAgent', () => {
       const cmds = (cmdUpdate as any[])[0].update.availableCommands
       const names = cmds.map((c: any) => c.name)
       expect(names).toContain('commit')
-      expect(names).not.toContain('compact')
+      expect(names).toContain('compact')
+      expect(names).toContain('config')
       expect(names).not.toContain('hidden-skill')
+
+      const config = cmds.find((c: any) => c.name === 'config')
+      expect(config._meta?.capability?.status).toBe('needs_mapping')
+      expect((cmdUpdate as any[])[0].update._meta?.capabilities).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            commandName: 'config',
+            status: 'needs_mapping',
+          }),
+        ]),
+      )
     })
 
     test('maps argumentHint to input.hint', async () => {

@@ -4,6 +4,7 @@ import mapValues from 'lodash-es/mapValues.js'
 import memoize from 'lodash-es/memoize.js'
 import { dirname, join, parse } from 'path'
 import { getPlatform } from 'src/utils/platform.js'
+import { loadMcpConfigsFromSettings } from '../acp/mcpManifest.js'
 import type { PluginError } from '../../types/plugin.js'
 import { getPluginErrorMessage } from '../../types/plugin.js'
 import { isClaudeInChromeMCPServer } from '../../utils/claudeInChrome/common.js'
@@ -1054,6 +1055,15 @@ export function getMcpConfigByName(name: string): ScopedMcpServerConfig | null {
   }
   if (userServers[name]) {
     return userServers[name]
+  }
+
+  // CCB: settings.json stores business MCPs (quotation, accurate, etc.) but
+  // getGlobalConfig() reads .claude.json which does not have them. Fall back
+  // to settings.json so sub-agents with mcpServers: [name] can find configs
+  // that were loaded via loadMcpConfigsFromSettings() at session init.
+  const settingsConfigs = loadMcpConfigsFromSettings()
+  if (settingsConfigs[name]) {
+    return settingsConfigs[name]
   }
 
   return null

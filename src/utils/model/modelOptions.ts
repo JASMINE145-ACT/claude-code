@@ -38,6 +38,11 @@ import {
   CHATGPT_CODEX_MODEL_OPTIONS,
   isChatGPTAuthMode,
 } from './chatgptModels.js'
+import {
+  getMiniMaxM3ModelOptions,
+  isMiniMaxM3ModelId,
+  shouldExposeMiniMaxM3Variants,
+} from './minimaxM3.js'
 
 // @[MODEL LAUNCH]: Update all the available and default model option strings below.
 
@@ -588,19 +593,13 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     customModel = initialMainLoopModel
   }
   if (customModel === null || options.some(opt => opt.value === customModel)) {
-    return filterModelOptionsByAllowlist(options)
+    return finalizeModelOptions(options)
   } else if (customModel === 'opusplan') {
-    return filterModelOptionsByAllowlist([...options, getOpusPlanOption()])
+    return finalizeModelOptions([...options, getOpusPlanOption()])
   } else if (customModel === 'opus' && getAPIProvider() === 'firstParty') {
-    return filterModelOptionsByAllowlist([
-      ...options,
-      getMaxOpusOption(fastMode),
-    ])
+    return finalizeModelOptions([...options, getMaxOpusOption(fastMode)])
   } else if (customModel === 'opus[1m]' && getAPIProvider() === 'firstParty') {
-    return filterModelOptionsByAllowlist([
-      ...options,
-      getMergedOpus1MOption(fastMode),
-    ])
+    return finalizeModelOptions([...options, getMergedOpus1MOption(fastMode)])
   } else {
     // Try to show a human-readable label for known Anthropic models, with an
     // upgrade hint if the alias now resolves to a newer version.
@@ -614,8 +613,31 @@ export function getModelOptions(fastMode = false): ModelOption[] {
         description: 'Custom model',
       })
     }
-    return filterModelOptionsByAllowlist(options)
+    return finalizeModelOptions(options)
   }
+}
+
+function appendMiniMaxM3Variants(options: ModelOption[]): void {
+  if (!shouldExposeMiniMaxM3Variants()) {
+    const current = getUserSpecifiedModelSetting()
+    const initial = getInitialMainLoopModel()
+    const hasMiniMaxCustom =
+      (current && isMiniMaxM3ModelId(String(current))) ||
+      (initial && isMiniMaxM3ModelId(String(initial)))
+    if (!hasMiniMaxCustom) {
+      return
+    }
+  }
+  for (const variant of getMiniMaxM3ModelOptions()) {
+    if (!options.some(existing => existing.value === variant.value)) {
+      options.push(variant)
+    }
+  }
+}
+
+function finalizeModelOptions(options: ModelOption[]): ModelOption[] {
+  appendMiniMaxM3Variants(options)
+  return filterModelOptionsByAllowlist(options)
 }
 
 /**

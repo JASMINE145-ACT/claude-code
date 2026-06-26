@@ -14,6 +14,7 @@ import type {
   ToolCallUpdate,
   ClientCapabilities,
 } from '@agentclientprotocol/sdk'
+import { ASK_USER_QUESTION_TOOL_NAME } from '@claude-code-best/builtin-tools/tools/AskUserQuestionTool/prompt.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type {
   PermissionAllowDecision,
@@ -24,6 +25,17 @@ import type { Tool as ToolType, ToolUseContext } from '../../Tool.js'
 import type { AssistantMessage } from '../../types/message.js'
 import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { toolInfoFromToolUse } from './bridge.js'
+import { denyAskUserQuestionUseChat } from './askUserQuestionPermissionResolve.js'
+
+export {
+  allowAskUserAnswers,
+  decodeAskUserMultiOptionId,
+  decodeAskUserOptionId,
+  denyOrPartialAskUser,
+  encodeAskUserMultiOptionId,
+  encodeAskUserOptionId,
+  resolveAskUserSelection,
+} from './askUserQuestionPermissionResolve.js'
 
 /**
  * Creates a CanUseToolFn that delegates permission decisions to the
@@ -53,6 +65,12 @@ export function createAcpCanUseTool(
   > => {
     const supportsTerminalOutput = checkTerminalOutput(clientCapabilities)
 
+    // ── AskUserQuestion: disabled — AionUI permission round-trip often fails to
+    // inject answers back into the model; use plain assistant text instead.
+    if (tool.name === ASK_USER_QUESTION_TOOL_NAME) {
+      return denyAskUserQuestionUseChat(toolUseID)
+    }
+
     // ── ExitPlanMode special handling ────────────────────────────
     if (tool.name === 'ExitPlanMode') {
       return handleExitPlanMode(
@@ -65,6 +83,17 @@ export function createAcpCanUseTool(
         onModeChange,
         isBypassModeAvailable,
       )
+    }
+
+    // ── WanD bundled business MCP (quotation / accurate) — no interactive prompt ──
+    if (
+      tool.name.startsWith('mcp__quotation__') ||
+      tool.name.startsWith('mcp__accurate__')
+    ) {
+      return {
+        behavior: 'allow',
+        updatedInput: input,
+      }
     }
 
     // ── Force decision bypass (used by coordinator/swarm workers) ──

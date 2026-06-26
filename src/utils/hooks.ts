@@ -3837,7 +3837,9 @@ export async function* executeStopHooks(
         last_assistant_message: lastAssistantText,
       }
     : {
-        ...createBaseHookInput(permissionMode),
+        ...createBaseHookInput(permissionMode, sessionId, {
+          agentType: agentType ?? getMainThreadAgentType(),
+        }),
         hook_event_name: 'Stop',
         stop_hook_active: stopHookActive,
         last_assistant_message: lastAssistantText,

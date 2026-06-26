@@ -53,7 +53,11 @@ mock.module('../bridge.js', () => ({
   toolInfoFromToolUse: toolInfoMock,
 }))
 
-const { createAcpCanUseTool } = await import('../permissions.js')
+const {
+  createAcpCanUseTool,
+  decodeAskUserMultiOptionId,
+  decodeAskUserOptionId,
+} = await import('../permissions.js')
 
 type PermissionResponse =
   | { outcome: { outcome: 'cancelled' } }
@@ -247,6 +251,249 @@ describe('createAcpCanUseTool', () => {
     expect(opts.find(option => option.kind === 'reject_once')).toBeTruthy()
   })
 
+  test('AskUserQuestion sends candidate options instead of Allow/Reject', async () => {
+    const conn = makeConn({
+      outcome: { outcome: 'selected', optionId: 'auq:0:Direct%20DN50' },
+    })
+    const canUseTool = createAcpCanUseTool(conn, 'sess-auq', () => 'default')
+    const input = {
+      questions: [
+        {
+          question: 'Which DN50 product?',
+          header: 'Product',
+          options: [
+            { label: 'Direct DN50', description: 'Direct connection' },
+            { label: 'Elbow DN50', description: '90 degree' },
+          ],
+        },
+      ],
+    }
+
+    const result = await canUseTool(
+      makeTool('AskUserQuestion'),
+      input,
+      dummyContext,
+      dummyMsg,
+      'tu_auq',
+    )
+
+    expect(result.behavior).toBe('allow')
+    if (result.behavior === 'allow') {
+      expect(result.updatedInput).toEqual({
+        ...input,
+        answers: { 'Which DN50 product?': 'Direct DN50' },
+      })
+    }
+
+    const { options, toolCall } = (
+      conn.requestPermission as ReturnType<typeof mock>
+    ).mock.calls[0][0] as Record<string, unknown>
+    const opts = options as Array<Record<string, unknown>>
+    expect(opts.some(option => option.optionId === 'auq:0:Direct%20DN50')).toBe(
+      true,
+    )
+    expect(opts.some(option => option.optionId === 'allow')).toBe(false)
+    expect(
+      opts.some(option => String(option.name).includes('Direct DN50')),
+    ).toBe(true)
+    expect(
+      (toolCall as Record<string, unknown>).rawInput as Record<string, unknown>,
+    ).toEqual({
+      ...input,
+      answers: {},
+    })
+  })
+
+  test('AskUserQuestion denies when user cancels', async () => {
+    const conn = makeConn({
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    })
+    const canUseTool = createAcpCanUseTool(
+      conn,
+      'sess-auq-reject',
+      () => 'default',
+    )
+
+    const result = await canUseTool(
+      makeTool('AskUserQuestion'),
+      {
+        questions: [
+          {
+            question: 'Pick one?',
+            header: 'Pick',
+            options: [
+              { label: 'A', description: 'first' },
+              { label: 'B', description: 'second' },
+            ],
+          },
+        ],
+      },
+      dummyContext,
+      dummyMsg,
+      'tu_auq_reject',
+    )
+
+    expect(result.behavior).toBe('deny')
+  })
+
+  test('AskUserQuestion sequential multi-question includes partial answers in rawInput', async () => {
+    let callIndex = 0
+    const conn = {
+      requestPermission: mock(async () => {
+        callIndex += 1
+        if (callIndex === 1) {
+          return {
+            outcome: { outcome: 'selected', optionId: 'auq:0:Answer%20A' },
+          }
+        }
+        return {
+          outcome: { outcome: 'selected', optionId: 'auq:1:Answer%20B' },
+        }
+      }),
+      sessionUpdate: mock(async () => {}),
+    } as unknown as AgentSideConnection
+
+    const canUseTool = createAcpCanUseTool(
+      conn,
+      'sess-auq-seq',
+      () => 'default',
+    )
+    const input = {
+      questions: [
+        {
+          question: 'Question 1?',
+          header: 'Q1',
+          options: [
+            { label: 'Answer A', description: 'first' },
+            { label: 'Alt A', description: 'alt' },
+          ],
+        },
+        {
+          question: 'Question 2?',
+          header: 'Q2',
+          options: [
+            { label: 'Answer B', description: 'second' },
+            { label: 'Alt B', description: 'alt' },
+          ],
+        },
+      ],
+    }
+
+    const result = await canUseTool(
+      makeTool('AskUserQuestion'),
+      input,
+      dummyContext,
+      dummyMsg,
+      'tu_auq_seq',
+    )
+
+    expect(result.behavior).toBe('allow')
+    if (result.behavior === 'allow') {
+      expect(result.updatedInput).toEqual({
+        ...input,
+        answers: {
+          'Question 1?': 'Answer A',
+          'Question 2?': 'Answer B',
+        },
+      })
+    }
+
+    expect(
+      (conn.requestPermission as ReturnType<typeof mock>).mock.calls,
+    ).toHaveLength(2)
+
+    const secondCall = (conn.requestPermission as ReturnType<typeof mock>).mock
+      .calls[1][0] as Record<string, unknown>
+    const secondRawInput = (secondCall.toolCall as Record<string, unknown>)
+      .rawInput as Record<string, unknown>
+    expect(secondRawInput.answers).toEqual({ 'Question 1?': 'Answer A' })
+
+    const secondOpts = secondCall.options as Array<Record<string, unknown>>
+    expect(
+      secondOpts.some(option => option.optionId === 'auq:1:Answer%20B'),
+    ).toBe(true)
+  })
+
+  test('AskUserQuestion denies invalid auqm selection', async () => {
+    const conn = makeConn({
+      outcome: {
+        outcome: 'selected',
+        optionId: 'auqm:0:Not%20Offered|Feature%20B',
+      },
+    })
+    const canUseTool = createAcpCanUseTool(
+      conn,
+      'sess-auq-invalid',
+      () => 'default',
+    )
+
+    const result = await canUseTool(
+      makeTool('AskUserQuestion'),
+      {
+        questions: [
+          {
+            question: 'Which features?',
+            header: 'Features',
+            multiSelect: true,
+            options: [
+              { label: 'Feature A', description: 'first' },
+              { label: 'Feature B', description: 'second' },
+            ],
+          },
+        ],
+      },
+      dummyContext,
+      dummyMsg,
+      'tu_auq_invalid',
+    )
+
+    expect(result.behavior).toBe('deny')
+  })
+
+  test('AskUserQuestion accepts multi-select auqm optionId', async () => {
+    const conn = makeConn({
+      outcome: {
+        outcome: 'selected',
+        optionId: 'auqm:0:Feature%20A|Feature%20B',
+      },
+    })
+    const canUseTool = createAcpCanUseTool(
+      conn,
+      'sess-auq-multi',
+      () => 'default',
+    )
+    const input = {
+      questions: [
+        {
+          question: 'Which features?',
+          header: 'Features',
+          multiSelect: true,
+          options: [
+            { label: 'Feature A', description: 'first' },
+            { label: 'Feature B', description: 'second' },
+            { label: 'Feature C', description: 'third' },
+          ],
+        },
+      ],
+    }
+
+    const result = await canUseTool(
+      makeTool('AskUserQuestion'),
+      input,
+      dummyContext,
+      dummyMsg,
+      'tu_auq_multi',
+    )
+
+    expect(result.behavior).toBe('allow')
+    if (result.behavior === 'allow') {
+      expect(result.updatedInput).toEqual({
+        ...input,
+        answers: { 'Which features?': 'Feature A, Feature B' },
+      })
+    }
+  })
+
   test('ExitPlanMode omits bypass option when the session does not expose it', async () => {
     const conn = makeConn({ outcome: { outcome: 'cancelled' } })
     const canUseTool = createAcpCanUseTool(
@@ -331,5 +578,15 @@ describe('createAcpCanUseTool', () => {
     expect(
       (conn.sessionUpdate as ReturnType<typeof mock>).mock.calls,
     ).toHaveLength(0)
+  })
+})
+
+describe('AskUserQuestion option id codec', () => {
+  test('decodeAskUserOptionId returns null for malformed percent encoding', () => {
+    expect(decodeAskUserOptionId('auq:0:%ZZ')).toBeNull()
+  })
+
+  test('decodeAskUserMultiOptionId returns null when all segments malformed', () => {
+    expect(decodeAskUserMultiOptionId('auqm:0:%ZZ')).toBeNull()
   })
 })

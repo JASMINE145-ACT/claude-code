@@ -384,6 +384,18 @@ export function toolInfoFromToolUse(
       }
     }
 
+    case 'AskUserQuestion': {
+      const questions = input?.questions as
+        | Array<{ question?: string; header?: string }>
+        | undefined
+      const first = questions?.[0]
+      return {
+        title: first?.question ?? first?.header ?? 'Question',
+        kind: 'other',
+        content: [],
+      }
+    }
+
     case 'ExitPlanMode': {
       const plan = (input as Record<string, unknown>)?.plan as
         | string

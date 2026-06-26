@@ -128,6 +128,31 @@ async function main(): Promise<void> {
     return;
   }
 
+  // JSON MCP manifest for AionUI shell (CCB-Wanding authority).
+  if (process.argv[2] === '--ccb-mcp-manifest') {
+    profileCheckpoint('cli_ccb_mcp_manifest_path');
+    const { ccbMcpManifestHandler } = await import('../cli/handlers/ccbMcpManifest.js');
+    const test = args.includes('--test');
+    const serverArg = args.find(arg => arg.startsWith('--server='));
+    const serverName = serverArg?.split('=')[1];
+    await ccbMcpManifestHandler({ test, serverName });
+    return;
+  }
+
+  // JSON assistant profile manifest for AionUI shell (CCB-Wanding authority).
+  if (process.argv[2] === '--ccb-assistant-profiles') {
+    profileCheckpoint('cli_ccb_assistant_profiles_path');
+    const { ccbAssistantProfilesHandler } = await import('../cli/handlers/ccbAssistantProfiles.js');
+    const idArg = args.find(arg => arg.startsWith('--id='));
+    const saveArg = args.find(arg => arg.startsWith('--save-json='));
+    await ccbAssistantProfilesHandler({
+      id: idArg?.slice('--id='.length),
+      delete: args.includes('--delete'),
+      saveJson: saveArg?.slice('--save-json='.length),
+    });
+    return;
+  }
+
   if (args[0] === 'weixin') {
     profileCheckpoint('cli_weixin_path');
     const { handleWeixinCli } = await import('@claude-code-best/weixin');

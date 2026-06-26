@@ -187,6 +187,7 @@ import {
   modelSupportsThinking,
   type ThinkingConfig,
 } from 'src/utils/thinking.js'
+import { resolveMiniMaxM3Variant } from 'src/utils/model/minimaxM3.js'
 import {
   isDeferredToolsDeltaEnabled,
   isSearchExtraToolsEnabled,
@@ -1682,15 +1683,16 @@ async function* queryModel(
       options.maxOutputTokensOverride ||
       getMaxOutputTokensForModel(options.model)
 
+    const minimaxVariant = resolveMiniMaxM3Variant(options.model)
     const hasThinking =
       thinkingConfig.type !== 'disabled' &&
       !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING)
     let thinking: BetaMessageStreamParams['thinking'] | undefined
 
-    // IMPORTANT: Do not change the adaptive-vs-budget thinking selection below
-    // without notifying the model launch DRI and research. This is a sensitive
-    // setting that can greatly affect model quality and bashing.
-    if (hasThinking && modelSupportsThinking(options.model)) {
+    if (minimaxVariant) {
+      // CCB MiniMax-M3: explicit thinking control; never use reasoningEffort.
+      thinking = { type: minimaxVariant.thinking.type }
+    } else if (hasThinking && modelSupportsThinking(options.model)) {
       if (
         !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING) &&
         modelSupportsAdaptiveThinking(options.model)
@@ -1792,7 +1794,9 @@ async function* queryModel(
     lastRequestBetas = filteredBetas
 
     return {
-      model: normalizeModelStringForAPI(options.model),
+      model:
+        minimaxVariant?.upstreamModel ??
+        normalizeModelStringForAPI(options.model),
       messages: addCacheBreakpoints(
         messagesForAPI,
         enablePromptCaching,

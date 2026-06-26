@@ -1,6 +1,7 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { MODEL_ALIASES } from './aliases.js'
 import { isModelAllowed } from './modelAllowlist.js'
+import { resolveMiniMaxM3Variant } from './minimaxM3.js'
 import { getAPIProvider } from './providers.js'
 import { sideQuery } from '../sideQuery.js'
 import {
@@ -38,6 +39,11 @@ export async function validateModel(
   // Check if it's a known alias (these are always valid)
   const lowerModel = normalizedModel.toLowerCase()
   if ((MODEL_ALIASES as readonly string[]).includes(lowerModel)) {
+    return { valid: true }
+  }
+
+  // MiniMax-M3 visible variants are pre-validated by CCB mapping
+  if (resolveMiniMaxM3Variant(normalizedModel)) {
     return { valid: true }
   }
 

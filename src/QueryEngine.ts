@@ -148,6 +148,7 @@ export type QueryEngineConfig = {
   readFileCache: FileStateCache
   customSystemPrompt?: string
   appendSystemPrompt?: string
+  userContextOverride?: { [k: string]: string }
   userSpecifiedModel?: string
   fallbackModel?: string
   thinkingConfig?: ThinkingConfig
@@ -231,6 +232,7 @@ export class QueryEngine {
       canUseTool,
       customSystemPrompt,
       appendSystemPrompt,
+      userContextOverride,
       userSpecifiedModel,
       fallbackModel,
       jsonSchema,
@@ -310,7 +312,7 @@ export class QueryEngine {
     })
     headlessProfilerCheckpoint('after_getSystemPrompt')
     const userContext = {
-      ...baseUserContext,
+      ...(userContextOverride ?? baseUserContext),
       ...getCoordinatorUserContext(
         mcpClients,
         isScratchpadEnabled() ? getScratchpadDir() : undefined,

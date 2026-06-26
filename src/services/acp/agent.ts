@@ -5,6 +5,7 @@
  * Architecture: Uses internal QueryEngine (not @anthropic-ai/claude-agent-sdk)
  * to directly run queries, with a bridge layer converting SDKMessage → ACP SessionUpdate.
  */
+import './wanDEnvBootstrap.js'
 import type {
   Agent,
   AgentSideConnection,
@@ -39,7 +40,7 @@ import type {
   SessionConfigOption,
 } from '@agentclientprotocol/sdk'
 import { randomUUID, type UUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Message } from '../../types/message.js'
 import { deserializeMessages } from '../../utils/conversationRecovery.js'
 import {
@@ -53,18 +54,53 @@ import { getTools } from '../../tools.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import type { PermissionMode } from '../../types/permissions.js'
 import type { Command } from '../../types/command.js'
+import { buildAvailableCommandsUpdatePayload } from './capabilities.js'
 import { getCommands } from '../../commands.js'
-import { getAgentDefinitionsWithOverrides } from '@claude-code-best/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import {
+  clearAgentDefinitionsCache,
+  getAgentDefinitionsWithOverrides,
+} from '@claude-code-best/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { prefetchAllMcpResources } from '../../services/mcp/client.js'
+import type { ScopedMcpServerConfig } from '@claude-code-best/mcp-client'
+import { loadMcpConfigsFromSettings } from './mcpManifest.js'
+import { omitLazySessionMcpServers } from './mcpSessionPrefetch.js'
+import {
+  consumeNextAssistantProfileId,
+  filterCommandsForAssistantProfile,
+  filterMcpConfigsForAssistantProfile,
+  resolvePresetContextFromMeta,
+  type CcbAssistantProfile,
+} from './assistantProfiles.js'
+import {
+  appendWanDDelegationIndex,
+  CCB_DEFAULT_SESSION_AGENT_ID,
+  filterDelegatableCustomAgents,
+  isSpecialistDirectSession,
+  isWandeOrchestratorSession,
+  repairAgentMarkdownBomIfNeeded,
+  resolveSessionAgentIdFromMeta,
+  resolveSessionProfile,
+  resolveSessionProfileIdForCreate,
+  resolveSessionUserContextOverride,
+  wrapCanUseToolForWandeOrchestrator,
+} from './agentSessionProfile.js'
 import {
   setOriginalCwd,
   switchSession,
   getSessionProjectDir,
 } from '../../bootstrap/state.js'
+import { publishActiveWorkspace } from './workspacePointer.js'
 import type { SessionId } from '../../types/ids.js'
 import { enableConfigs } from '../../utils/config.js'
 import { FileStateCache } from '../../utils/fileStateCache.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { AppState } from '../../state/AppStateStore.js'
+import {
+  resetToolCallRepeatState,
+  wrapCanUseToolWithRepeatGuard,
+  wrapSdkMessagesForInventoryBatch,
+} from './mcpToolRepeatGuard.js'
+import { scheduleWanDMcpWarmup } from './wanDMcpWarmup.js'
 import { createAcpCanUseTool } from './permissions.js'
 import {
   forwardSessionUpdates,
@@ -81,6 +117,11 @@ import { listSessionsImpl } from '../../utils/listSessionsImpl.js'
 import { resolveSessionFilePath } from '../../utils/sessionStoragePortable.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
 import { getModelOptions } from '../../utils/model/modelOptions.js'
+import {
+  getMiniMaxM3ModelOptions,
+  resolveMiniMaxM3Variant,
+  shouldExposeMiniMaxM3Variants,
+} from '../../utils/model/minimaxM3.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 
 // ── Session state ─────────────────────────────────────────────────
@@ -91,6 +132,8 @@ type AcpSession = {
   cancelGeneration: number
   cwd: string
   sessionFingerprint: string
+  appliedProfileId?: string
+  sessionCreateParams?: Pick<NewSessionRequest, 'mcpServers' | '_meta'>
   modes: SessionModeState
   models: SessionModelState
   configOptions: SessionConfigOption[]
@@ -108,15 +151,206 @@ type PendingPrompt = {
   resolve: (cancelled: boolean) => void
 }
 
+type AcpParamMcpServer = { name: string } & Record<string, unknown>
+
+function loadMcpConfigsFromParams(
+  paramServers: AcpParamMcpServer[],
+): Record<string, ScopedMcpServerConfig> {
+  const mcpConfigs: Record<string, ScopedMcpServerConfig> = {}
+  for (const server of paramServers) {
+    if (
+      server &&
+      typeof server === 'object' &&
+      typeof server.name === 'string'
+    ) {
+      const { name, ...rest } = server
+      mcpConfigs[name] = {
+        ...rest,
+        scope: 'dynamic',
+      } as ScopedMcpServerConfig
+    }
+  }
+  return mcpConfigs
+}
+
+/** User MCP from settings.json, overlaid by ACP client servers (e.g. AionUI guide_mcp). */
+export function resolveSessionMcpConfigs(
+  params: Pick<NewSessionRequest, 'mcpServers'>,
+  assistantProfile?: CcbAssistantProfile | null,
+): Record<string, ScopedMcpServerConfig> {
+  const paramServers = (params.mcpServers ?? []) as AcpParamMcpServer[]
+  return {
+    ...filterMcpConfigsForAssistantProfile(
+      loadMcpConfigsFromSettings(),
+      assistantProfile ?? null,
+    ),
+    ...loadMcpConfigsFromParams(paramServers),
+  }
+}
+
 // ── Agent class ───────────────────────────────────────────────────
+
+/** WanD default router must sync-wait Agent() — async subagents break table delivery in ACP. */
+export function ensureWanDSyncSubagents(): void {
+  if (!process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS) {
+    process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
+  }
+}
 
 export class AcpAgent implements Agent {
   private conn: AgentSideConnection
   sessions = new Map<string, AcpSession>()
   private clientCapabilities?: ClientCapabilities
+  /** User-selected model variant per session — survives in-memory session eviction / recreate. */
+  private sessionPreferredModelIds = new Map<string, string>()
+  /** Avoid re-teardown when the same stale-id pair was already rehydrated this process. */
+  private rehydratedStalePairs = new Set<string>()
 
   constructor(conn: AgentSideConnection) {
+    ensureWanDSyncSubagents()
     this.conn = conn
+  }
+
+  private rememberSessionModelPreference(
+    sessionId: string,
+    modelId: string,
+  ): void {
+    const trimmed = modelId.trim()
+    if (!trimmed) return
+    this.sessionPreferredModelIds.set(sessionId, trimmed)
+  }
+
+  /**
+   * aioncore may keep a persisted session id after IdleTimeout kills the CLI.
+   * After session/new the live process often has exactly one in-memory session
+   * with a different id — redirect prompt/setModel to that session instead of
+   * failing with "Session not found" (mislabeled as provider 404 upstream).
+   */
+  private resolveSessionRequest(requestedSessionId: string): {
+    session: AcpSession
+    sessionId: string
+  } {
+    const direct = this.sessions.get(requestedSessionId)
+    if (direct) {
+      return { session: direct, sessionId: requestedSessionId }
+    }
+
+    if (this.sessions.size === 1) {
+      const [activeSessionId, session] = this.sessions.entries().next()
+        .value as [string, AcpSession]
+      if (activeSessionId !== requestedSessionId) {
+        console.warn(
+          `[ACP] stale session id redirect requested=${requestedSessionId} active=${activeSessionId}`,
+        )
+      }
+      return { session, sessionId: activeSessionId }
+    }
+
+    throw new Error(`Session ${requestedSessionId} not found`)
+  }
+
+  /**
+   * After IdleTimeout, aioncore may prompt with a persisted session id while the
+   * live CLI only has a fresh empty session/new id. Rebuild the requested session
+   * from disk transcript so the model regains prior turns.
+   */
+  private async resolveSessionRequestForPrompt(
+    requestedSessionId: string,
+  ): Promise<{ session: AcpSession; sessionId: string }> {
+    const direct = this.sessions.get(requestedSessionId)
+    if (direct) {
+      return { session: direct, sessionId: requestedSessionId }
+    }
+
+    if (this.sessions.size === 1) {
+      const [activeSessionId, activeSession] = this.sessions.entries().next()
+        .value as [string, AcpSession]
+      if (activeSessionId !== requestedSessionId) {
+        const rehydrated = await this.tryRehydrateStaleSession(
+          requestedSessionId,
+          activeSessionId,
+          activeSession,
+        )
+        if (rehydrated) {
+          return rehydrated
+        }
+        console.warn(
+          `[ACP] stale session id redirect requested=${requestedSessionId} active=${activeSessionId}`,
+        )
+      }
+      return { session: activeSession, sessionId: activeSessionId }
+    }
+
+    throw new Error(`Session ${requestedSessionId} not found`)
+  }
+
+  private async tryRehydrateStaleSession(
+    requestedSessionId: string,
+    activeSessionId: string,
+    activeSession: AcpSession,
+  ): Promise<{ session: AcpSession; sessionId: string } | null> {
+    const pairKey = `${requestedSessionId}<-${activeSessionId}`
+    const cached = this.sessions.get(requestedSessionId)
+    if (cached && this.rehydratedStalePairs.has(pairKey)) {
+      return { session: cached, sessionId: requestedSessionId }
+    }
+
+    let diskMessageCount = 0
+    try {
+      const log = await getLastSessionLog(requestedSessionId as UUID)
+      diskMessageCount = log?.messages?.length ?? 0
+      if (diskMessageCount === 0) {
+        return null
+      }
+    } catch {
+      return null
+    }
+
+    const resolved = await resolveSessionFilePath(
+      requestedSessionId,
+      activeSession.cwd,
+    )
+    if (!resolved) {
+      return null
+    }
+
+    await this.teardownSession(activeSessionId)
+
+    const bootstrap = activeSession.sessionCreateParams ?? {
+      mcpServers: [],
+      _meta: activeSession.appliedProfileId
+        ? { ccbAgentId: activeSession.appliedProfileId }
+        : undefined,
+    }
+
+    await this.getOrCreateSession({
+      sessionId: requestedSessionId,
+      cwd: activeSession.cwd,
+      mcpServers: bootstrap.mcpServers ?? [],
+      _meta: bootstrap._meta,
+    })
+
+    const session = this.sessions.get(requestedSessionId)
+    if (!session) {
+      return null
+    }
+
+    this.rehydratedStalePairs.add(pairKey)
+    console.info(
+      `[ACP] stale session rehydrated from disk requested=${requestedSessionId} replaced=${activeSessionId} diskMessages=${diskMessageCount}`,
+    )
+    return { session, sessionId: requestedSessionId }
+  }
+
+  private resolveSessionPreferredModelId(
+    sessionId: string,
+    profileModel?: string | null,
+  ): string | undefined {
+    if (typeof profileModel === 'string' && profileModel.trim()) {
+      return profileModel.trim()
+    }
+    const remembered = this.sessionPreferredModelIds.get(sessionId)
+    return remembered?.trim() || undefined
   }
 
   // ── initialize ────────────────────────────────────────────────
@@ -260,10 +494,8 @@ export class AcpAgent implements Agent {
   // ── prompt ────────────────────────────────────────────────────
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
-    const session = this.sessions.get(params.sessionId)
-    if (!session) {
-      throw new Error(`Session ${params.sessionId} not found`)
-    }
+    const { session, sessionId: effectiveSessionId } =
+      await this.resolveSessionRequestForPrompt(params.sessionId)
 
     // Extract text/image content from the prompt
     const promptInput = promptToQueryInput(params.prompt)
@@ -303,12 +535,14 @@ export class AcpAgent implements Agent {
       // Switch global session state so recordTranscript writes to the correct
       // session file. Without this, multi-session scenarios (or creating a new
       // session after another) write transcript data to the wrong file.
-      switchSession(params.sessionId as SessionId, getSessionProjectDir())
+      switchSession(effectiveSessionId as SessionId, getSessionProjectDir())
 
-      const sdkMessages = session.queryEngine.submitMessage(promptInput)
+      const sdkMessages = wrapSdkMessagesForInventoryBatch(
+        session.queryEngine.submitMessage(promptInput),
+      )
 
       const { stopReason, usage } = await forwardSessionUpdates(
-        params.sessionId,
+        effectiveSessionId,
         sdkMessages,
         this.conn,
         session.queryEngine.getAbortSignal(),
@@ -350,7 +584,7 @@ export class AcpAgent implements Agent {
         (err.message.includes('terminated') ||
           err.message.includes('process exited'))
       ) {
-        this.teardownSession(params.sessionId)
+        this.teardownSession(effectiveSessionId)
         throw new Error(
           'The Claude Agent process exited unexpectedly. Please start a new session.',
         )
@@ -396,13 +630,12 @@ export class AcpAgent implements Agent {
   async setSessionMode(
     params: SetSessionModeRequest,
   ): Promise<SetSessionModeResponse> {
-    const session = this.sessions.get(params.sessionId)
-    if (!session) {
-      throw new Error('Session not found')
-    }
+    const { sessionId: effectiveSessionId } = this.resolveSessionRequest(
+      params.sessionId,
+    )
 
-    this.applySessionMode(params.sessionId, params.modeId)
-    await this.updateConfigOption(params.sessionId, 'mode', params.modeId)
+    this.applySessionMode(effectiveSessionId, params.modeId)
+    await this.updateConfigOption(effectiveSessionId, 'mode', params.modeId)
     return {}
   }
 
@@ -411,14 +644,22 @@ export class AcpAgent implements Agent {
   async unstable_setSessionModel(
     params: SetSessionModelRequest,
   ): Promise<SetSessionModelResponse> {
-    const session = this.sessions.get(params.sessionId)
-    if (!session) {
-      throw new Error('Session not found')
+    const { session, sessionId: effectiveSessionId } =
+      this.resolveSessionRequest(params.sessionId)
+    const modelId = params.modelId.trim()
+    if (shouldExposeMiniMaxM3Variants() && resolveMiniMaxM3Variant(modelId)) {
+      applyMiniMaxM3SessionModels(session, modelId)
     }
+
+    this.rememberSessionModelPreference(effectiveSessionId, modelId)
+    if (effectiveSessionId !== params.sessionId) {
+      this.rememberSessionModelPreference(params.sessionId, modelId)
+    }
+
     // Store the raw value — QueryEngine.submitMessage() calls
     // parseUserSpecifiedModel() to resolve aliases (e.g. "sonnet" → "glm-5.1-turbo")
-    session.queryEngine.setModel(params.modelId)
-    await this.updateConfigOption(params.sessionId, 'model', params.modelId)
+    session.queryEngine.setModel(modelId)
+    await this.updateConfigOption(effectiveSessionId, 'model', modelId)
     return {}
   }
 
@@ -427,10 +668,8 @@ export class AcpAgent implements Agent {
   async setSessionConfigOption(
     params: SetSessionConfigOptionRequest,
   ): Promise<SetSessionConfigOptionResponse> {
-    const session = this.sessions.get(params.sessionId)
-    if (!session) {
-      throw new Error('Session not found')
-    }
+    const { session, sessionId: effectiveSessionId } =
+      this.resolveSessionRequest(params.sessionId)
     if (typeof params.value !== 'string') {
       throw new Error(
         `Invalid value for config option ${params.configId}: ${String(params.value)}`,
@@ -445,16 +684,23 @@ export class AcpAgent implements Agent {
     const value = params.value
 
     if (params.configId === 'mode') {
-      this.applySessionMode(params.sessionId, value)
+      this.applySessionMode(effectiveSessionId, value)
       await this.conn.sessionUpdate({
-        sessionId: params.sessionId,
+        sessionId: effectiveSessionId,
         update: {
           sessionUpdate: 'current_mode_update',
           currentModeId: value,
         },
       })
     } else if (params.configId === 'model') {
+      if (shouldExposeMiniMaxM3Variants() && resolveMiniMaxM3Variant(value)) {
+        applyMiniMaxM3SessionModels(session, value)
+      }
       session.queryEngine.setModel(value)
+      this.rememberSessionModelPreference(effectiveSessionId, value)
+      if (effectiveSessionId !== params.sessionId) {
+        this.rememberSessionModelPreference(params.sessionId, value)
+      }
     }
 
     this.syncSessionConfigState(session, params.configId, value)
@@ -492,6 +738,7 @@ export class AcpAgent implements Agent {
 
     // Set CWD for the session
     setOriginalCwd(cwd)
+    publishActiveWorkspace(cwd)
     const previousProcessCwd = process.cwd()
     let processCwdChanged = false
     try {
@@ -502,12 +749,75 @@ export class AcpAgent implements Agent {
     }
 
     try {
+      const meta = params._meta as Record<string, unknown> | null | undefined
+      const resolvedProfile = resolveSessionProfileIdForCreate(meta, {
+        consumeHandoff: true,
+      })
+      const sessionProfileId = resolvedProfile.profileId
+      if (resolvedProfile.source === 'handoff') {
+        console.info(
+          `[ACP] session profile id from handoff: ${sessionProfileId}`,
+        )
+      } else if (resolvedProfile.source === 'meta') {
+        console.info(
+          `[ACP] session profile id from session meta: ${sessionProfileId}`,
+        )
+      } else if (resolvedProfile.source === 'default') {
+        console.info(
+          `[ACP] session profile id from default fallback: ${sessionProfileId}`,
+        )
+      }
+      const resolvedSessionProfile = sessionProfileId
+        ? resolveSessionProfile(sessionProfileId)
+        : { profile: null, profileId: undefined, source: undefined }
+      const assistantProfile = resolvedSessionProfile.profile
+      if (resolvedSessionProfile.source === 'agent') {
+        console.info(
+          `[ACP] agent session profile applied: ${resolvedSessionProfile.profileId}`,
+        )
+      } else if (resolvedSessionProfile.source === 'assistant') {
+        console.info(
+          `[ACP] legacy assistant session profile applied: ${resolvedSessionProfile.profileId}`,
+        )
+      }
+      if (sessionProfileId && !assistantProfile) {
+        console.warn(
+          `[ACP] session profile '${sessionProfileId}' not found under agents or assistants dir`,
+        )
+      }
+      const presetContext =
+        assistantProfile || sessionProfileId
+          ? undefined
+          : resolvePresetContextFromMeta(meta)
+
       // Build tools with a permissive permission context.
       const permissionContext = getEmptyToolPermissionContext()
-      const tools: Tools = getTools(permissionContext)
+      const baseTools: Tools = getTools(permissionContext)
+
+      // Register MCP servers for this session. MCP tools must appear in the
+      // tools[] array passed to QueryEngine (not just in mcpClients) so the
+      // model can invoke them directly — see acp-session-flow.md § "Source vs
+      // live dist".
+      //
+      // Load user MCP from CLAUDE_CONFIG_DIR/settings.json (quotation, accurate,
+      // excel-mcp for CCB-Wanding), filtered by assistant profile allowlist.
+      // AionUI dynamic servers (e.g. guide_mcp) merge via session/new params.
+      //
+      // Do NOT prefetch all settings MCPs unconditionally — excel-mcp COM startup
+      // (~5s) blocked session/new. Lazy servers connect on first tool use via
+      // memoized connectToServer. Sub-agents prefetch their own mcpServers on spawn.
+      const mcpConfigs = omitLazySessionMcpServers(
+        resolveSessionMcpConfigs(params, assistantProfile),
+      )
+      const { clients: mcpClients, tools: mcpTools } =
+        await prefetchAllMcpResources(mcpConfigs)
+      const tools: Tools = [...baseTools, ...mcpTools]
+      console.info(
+        `[ACP] session mcp servers: ${Object.keys(mcpConfigs).join(', ') || '(none)'} profile=${sessionProfileId ?? '(none)'}`,
+      )
+      scheduleWanDMcpWarmup(sessionProfileId)
 
       // Parse permission mode from _meta (passed by RCS/acp-link) or settings.
-      const meta = params._meta as Record<string, unknown> | null | undefined
       const hasMetaPermissionMode = hasOwnField(meta, 'permissionMode')
       const metaPermissionMode = hasMetaPermissionMode
         ? meta?.permissionMode
@@ -515,14 +825,18 @@ export class AcpAgent implements Agent {
       const settingsPermissionMode = this.getSetting<string>(
         'permissions.defaultMode',
       )
+      const assistantPermissionMode =
+        !hasMetaPermissionMode && assistantProfile?.defaults.permission_mode
+          ? assistantProfile.defaults.permission_mode
+          : undefined
       const permissionMode = resolveSessionPermissionMode(
-        metaPermissionMode,
-        hasMetaPermissionMode,
+        metaPermissionMode ?? assistantPermissionMode,
+        hasMetaPermissionMode || Boolean(assistantPermissionMode),
         settingsPermissionMode,
       )
 
       // Create the permission bridge canUseTool function
-      const canUseTool = createAcpCanUseTool(
+      const baseCanUseTool = createAcpCanUseTool(
         this.conn,
         sessionId,
         () => this.sessions.get(sessionId)?.modes.currentModeId ?? 'default',
@@ -535,9 +849,13 @@ export class AcpAgent implements Agent {
           this.sessions.get(sessionId)?.appState.toolPermissionContext
             .isBypassPermissionsModeAvailable ?? false,
       )
-
-      // Parse MCP servers from ACP params
-      // MCP server config is handled separately in the tools system
+      const guardedCanUseTool = wrapCanUseToolWithRepeatGuard(
+        baseCanUseTool,
+        sessionId,
+      )
+      const canUseTool = isWandeOrchestratorSession(sessionProfileId)
+        ? wrapCanUseToolForWandeOrchestrator(guardedCanUseTool)
+        : guardedCanUseTool
 
       // ACP clients can expose bypass only when both the process and local config allow it.
       const isBypassAvailable = isAcpBypassPermissionModeAvailable(
@@ -555,21 +873,57 @@ export class AcpAgent implements Agent {
       }
 
       // Load commands and agent definitions for subagent support
-      const [commands, agentDefinitionsResult] = await Promise.all([
+      const bomRepaired = repairAgentMarkdownBomIfNeeded()
+      if (bomRepaired.length > 0) {
+        clearAgentDefinitionsCache()
+      }
+      const [allCommands, agentDefinitionsResult] = await Promise.all([
         getCommands(cwd),
         getAgentDefinitionsWithOverrides(cwd),
       ])
+      const delegatableActiveAgents = filterDelegatableCustomAgents(
+        agentDefinitionsResult.activeAgents,
+      )
+      const specialistDirectSession = isSpecialistDirectSession(
+        sessionProfileId,
+        assistantProfile,
+      )
+      const sessionDelegatableAgents = specialistDirectSession
+        ? []
+        : delegatableActiveAgents
+      const filteredAgentDefinitions = {
+        ...agentDefinitionsResult,
+        activeAgents: sessionDelegatableAgents,
+      }
+      const commands = filterCommandsForAssistantProfile(
+        allCommands,
+        assistantProfile,
+      )
+
+      const orchestratorSystemPrompt =
+        sessionProfileId === CCB_DEFAULT_SESSION_AGENT_ID
+          ? appendWanDDelegationIndex(
+              assistantProfile?.instructions.system_prompt,
+              sessionDelegatableAgents,
+            )
+          : assistantProfile?.instructions.system_prompt
 
       // Inject agent definitions into appState
-      appState.agentDefinitions = agentDefinitionsResult
+      appState.agentDefinitions = filteredAgentDefinitions
+
+      const userContextOverride = resolveSessionUserContextOverride({
+        assistantProfile,
+        sessionProfileId,
+        presetContext,
+      })
 
       // Build QueryEngine config
       const engineConfig: QueryEngineConfig = {
         cwd,
         tools,
         commands,
-        mcpClients: [],
-        agents: agentDefinitionsResult.activeAgents,
+        mcpClients,
+        agents: sessionDelegatableAgents,
         canUseTool,
         getAppState: () => appState,
         setAppState: (updater: (prev: AppState) => AppState) => {
@@ -580,6 +934,22 @@ export class AcpAgent implements Agent {
         includePartialMessages: true,
         replayUserMessages: true,
         initialMessages: opts.initialMessages,
+        ...(orchestratorSystemPrompt
+          ? { customSystemPrompt: orchestratorSystemPrompt }
+          : {}),
+        ...(userContextOverride ? { userContextOverride } : {}),
+        ...(assistantProfile?.defaults.model
+          ? { userSpecifiedModel: assistantProfile.defaults.model }
+          : {}),
+      }
+
+      const profileModel = assistantProfile?.defaults.model ?? null
+      const preferredSessionModel = this.resolveSessionPreferredModelId(
+        sessionId,
+        profileModel,
+      )
+      if (preferredSessionModel && !assistantProfile?.defaults.model) {
+        engineConfig.userSpecifiedModel = preferredSessionModel
       }
 
       const queryEngine = new QueryEngine(engineConfig)
@@ -628,20 +998,23 @@ export class AcpAgent implements Agent {
         availableModes,
       }
 
-      // Build models
+      // Build models — MiniMax sessions expose CCB variant ids, not effort tiers
       const modelOptions = getModelOptions()
       const currentModel = getMainLoopModel()
-      const models: SessionModelState = {
-        availableModels: modelOptions.map(m => ({
-          modelId: String(m.value ?? ''),
-          name: m.label ?? String(m.value ?? ''),
-          description: m.description ?? undefined,
-        })),
-        currentModelId: currentModel,
-      }
+      const rawModelId = preferredSessionModel || currentModel
+      const models: SessionModelState = shouldExposeMiniMaxM3Variants()
+        ? buildMiniMaxM3SessionModels(rawModelId)
+        : {
+            availableModels: modelOptions.map(m => ({
+              modelId: String(m.value ?? ''),
+              name: m.label ?? String(m.value ?? ''),
+              description: m.description ?? undefined,
+            })),
+            currentModelId: rawModelId,
+          }
 
       // Set the model on the engine
-      queryEngine.setModel(currentModel)
+      queryEngine.setModel(models.currentModelId)
 
       // Build config options
       const configOptions = buildConfigOptions(modes, models)
@@ -662,12 +1035,18 @@ export class AcpAgent implements Agent {
         clientCapabilities: this.clientCapabilities,
         appState,
         commands,
+        sessionCreateParams: {
+          mcpServers: params.mcpServers,
+          _meta: params._meta,
+        },
         sessionFingerprint: computeSessionFingerprint({
           cwd,
           mcpServers: params.mcpServers as
             | Array<{ name: string; [key: string]: unknown }>
             | undefined,
+          profileId: sessionProfileId,
         }),
+        appliedProfileId: sessionProfileId,
       }
 
       this.sessions.set(sessionId, session)
@@ -691,6 +1070,11 @@ export class AcpAgent implements Agent {
     mcpServers?: NewSessionRequest['mcpServers']
     _meta?: NewSessionRequest['_meta']
   }): Promise<NewSessionResponse> {
+    const meta = params._meta as Record<string, unknown> | null | undefined
+    const { profileId: requestedProfileId } = resolveSessionProfileIdForCreate(
+      meta,
+      { consumeHandoff: false },
+    )
     const existingSession = this.sessions.get(params.sessionId)
     if (existingSession) {
       const fingerprint = computeSessionFingerprint({
@@ -698,6 +1082,7 @@ export class AcpAgent implements Agent {
         mcpServers: params.mcpServers as
           | Array<{ name: string; [key: string]: unknown }>
           | undefined,
+        profileId: requestedProfileId,
       })
       if (fingerprint === existingSession.sessionFingerprint) {
         const resolved = await resolveSessionFilePath(
@@ -709,8 +1094,26 @@ export class AcpAgent implements Agent {
           resolved ? dirname(resolved.filePath) : null,
         )
         setOriginalCwd(params.cwd)
+        publishActiveWorkspace(params.cwd)
 
         await this.replaySessionHistory(params)
+
+        // Reused in-memory sessions may still carry legacy effort-tier model
+        // lists from an older CCB build — refresh before aioncore caches them.
+        const configModelOption = existingSession.configOptions.find(
+          o => o.id === 'model',
+        )
+        const configModel =
+          typeof configModelOption?.currentValue === 'string'
+            ? configModelOption.currentValue
+            : ''
+        const modelSeed = configModel || existingSession.models.currentModelId
+        if (configModel) {
+          this.rememberSessionModelPreference(params.sessionId, configModel)
+        }
+        if (shouldExposeMiniMaxM3Variants()) {
+          applyMiniMaxM3SessionModels(existingSession, modelSeed)
+        }
 
         return {
           sessionId: params.sessionId,
@@ -731,6 +1134,7 @@ export class AcpAgent implements Agent {
     const projectDir = resolved ? dirname(resolved.filePath) : null
     switchSession(params.sessionId as SessionId, projectDir)
     setOriginalCwd(params.cwd)
+    publishActiveWorkspace(params.cwd)
 
     let initialMessages: Message[] | undefined
     if (resolved) {
@@ -781,6 +1185,7 @@ export class AcpAgent implements Agent {
     if (!session) return
 
     await this.cancel({ sessionId })
+    resetToolCallRepeatState(sessionId)
     this.sessions.delete(sessionId)
   }
 
@@ -884,22 +1289,14 @@ export class AcpAgent implements Agent {
     const session = this.sessions.get(sessionId)
     if (!session) return
 
-    const availableCommands = session.commands
-      .filter(
-        cmd =>
-          cmd.type === 'prompt' && !cmd.isHidden && cmd.userInvocable !== false,
-      )
-      .map(cmd => ({
-        name: cmd.name,
-        description: cmd.description,
-        input: cmd.argumentHint ? { hint: cmd.argumentHint } : undefined,
-      }))
+    const payload = buildAvailableCommandsUpdatePayload(session.commands)
 
     await this.conn.sessionUpdate({
       sessionId,
       update: {
         sessionUpdate: 'available_commands_update',
-        availableCommands,
+        availableCommands: payload.availableCommands,
+        _meta: payload._meta,
       },
     })
   }
@@ -1067,6 +1464,52 @@ function compactPendingQueue(session: AcpSession): void {
     session.pendingQueue = session.pendingQueue.slice(session.pendingQueueHead)
     session.pendingQueueHead = 0
   }
+}
+
+function normalizeMiniMaxM3SessionModelId(modelId: string): string {
+  const trimmed = modelId.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === 'minimax-m3-thinking') {
+    return 'minimax-m3-thinking'
+  }
+  const slash = lower.indexOf('/')
+  const base = slash === -1 ? lower : lower.slice(0, slash)
+  if (base === 'minimax-m3-thinking') {
+    return 'minimax-m3-thinking'
+  }
+  const variant = resolveMiniMaxM3Variant(trimmed)
+  if (variant) {
+    return variant.thinking.type === 'adaptive'
+      ? 'minimax-m3-thinking'
+      : 'minimax-m3'
+  }
+  if (lower.includes('minimax')) {
+    return 'minimax-m3'
+  }
+  return trimmed
+}
+
+function buildMiniMaxM3SessionModels(
+  currentModelId: string,
+): SessionModelState {
+  const availableModels = getMiniMaxM3ModelOptions().map(m => ({
+    modelId: m.value,
+    name: m.label,
+    description: m.description,
+  }))
+  const normalized = normalizeMiniMaxM3SessionModelId(currentModelId)
+  const resolvedCurrent = availableModels.some(m => m.modelId === normalized)
+    ? normalized
+    : (availableModels[0]?.modelId ?? 'minimax-m3')
+  return { availableModels, currentModelId: resolvedCurrent }
+}
+
+function applyMiniMaxM3SessionModels(
+  session: AcpSession,
+  modelId: string,
+): void {
+  session.models = buildMiniMaxM3SessionModels(modelId)
+  session.configOptions = buildConfigOptions(session.modes, session.models)
 }
 
 function buildConfigOptions(

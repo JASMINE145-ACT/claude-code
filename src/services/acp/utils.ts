@@ -162,11 +162,16 @@ export function resolvePermissionMode(
 export function computeSessionFingerprint(params: {
   cwd: string
   mcpServers?: Array<{ name: string; [key: string]: unknown }>
+  profileId?: string
 }): string {
   const servers = [...(params.mcpServers ?? [])].sort((a, b) =>
     a.name.localeCompare(b.name),
   )
-  return JSON.stringify({ cwd: params.cwd, mcpServers: servers })
+  return JSON.stringify({
+    cwd: params.cwd,
+    mcpServers: servers,
+    profileId: params.profileId ?? '',
+  })
 }
 
 // ── Title sanitization ────────────────────────────────────────────
